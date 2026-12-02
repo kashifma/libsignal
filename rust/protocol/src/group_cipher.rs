@@ -112,10 +112,17 @@ fn get_sender_key(
 
     let mut sender_chain_key = sender_chain_key;
 
+    // Only the newest MAX_MESSAGE_KEYS skipped keys can stay in the cache, so skip deriving
+    // older ones and add the rest in one step. The stored result is the same as adding every
+    // key one by one, without the quadratic cost.
+    let mut skipped_keys = Vec::with_capacity(jump.min(consts::MAX_MESSAGE_KEYS));
     while sender_chain_key.iteration() < iteration {
-        state.add_sender_message_key(&sender_chain_key.sender_message_key());
+        if (iteration - sender_chain_key.iteration()) as usize <= consts::MAX_MESSAGE_KEYS {
+            skipped_keys.push(sender_chain_key.sender_message_key());
+        }
         sender_chain_key = sender_chain_key.next()?;
     }
+    state.add_sender_message_keys(&skipped_keys);
 
     state.set_sender_chain_key(sender_chain_key.next()?);
     Ok(sender_chain_key.sender_message_key())
@@ -284,4 +291,60 @@ pub async fn create_sender_key_distribution_message<R: Rng + CryptoRng>(
             .signing_key_public()
             .map_err(|_| SignalProtocolError::InvalidSenderKeySession { distribution_id })?,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skipped_sender_keys_match_one_by_one_storage() {
+        let public_key = KeyPair::generate(&mut rand::rng()).public_key;
+        let mut record = SenderKeyRecord::new_empty();
+        record.add_sender_key_state(
+            SENDERKEY_MESSAGE_CURRENT_VERSION,
+            7,
+            0,
+            &[42; 32],
+            public_key,
+            None,
+        );
+        let state = record
+            .sender_key_state_for_chain_id(7)
+            .expect("state was just added");
+
+        // Reference model of the previous storage: append each skipped iteration and drop the
+        // oldest whenever the cap is exceeded.
+        let mut expected: Vec<u32> = vec![];
+        let mut next_iteration = 0u32;
+
+        for iteration in [5, 6, 1500, 1600, 2500, 4200, 4201, 9000, 9001, 34_000] {
+            let key = get_sender_key(state, iteration, Uuid::nil()).expect("within the jump limit");
+            assert_eq!(key.iteration(), iteration);
+
+            for skipped in next_iteration..iteration {
+                expected.push(skipped);
+                if expected.len() > consts::MAX_MESSAGE_KEYS {
+                    expected.remove(0);
+                }
+            }
+            next_iteration = iteration + 1;
+
+            let stored: Vec<u32> = state
+                .as_protobuf()
+                .sender_message_keys
+                .iter()
+                .map(|k| k.iteration)
+                .collect();
+            assert_eq!(
+                stored, expected,
+                "cache differs after iteration {iteration}"
+            );
+        }
+
+        // A skipped key that is still cached can be used once.
+        let cached = *expected.last().expect("not empty");
+        assert!(get_sender_key(state, cached, Uuid::nil()).is_ok());
+        assert!(get_sender_key(state, cached, Uuid::nil()).is_err());
+    }
 }

@@ -241,10 +241,20 @@ impl RatchetState {
         }
 
         // Advance the chain to the target counter, caching skipped keys.
+        //
+        // The cache keeps only the newest MAX_MESSAGE_KEYS keys, so any older skipped key
+        // would be evicted before this call returns. Collect only the keys that can survive and
+        // add them in one step. The stored result is identical to inserting every key one by
+        // one, but avoids quadratic work, which an unauthenticated message could otherwise
+        // trigger (the MAC is checked only after this runs).
+        let mut skipped_keys = Vec::with_capacity(jump.min(consts::MAX_MESSAGE_KEYS));
         while chain_key.index() < counter {
-            self.store_skipped_key(their_ephemeral, chain_key.message_keys());
+            if (counter - chain_key.index()) as usize <= consts::MAX_MESSAGE_KEYS {
+                skipped_keys.push(chain_key.message_keys());
+            }
             chain_key = chain_key.next_chain_key();
         }
+        self.store_skipped_keys(their_ephemeral, skipped_keys);
 
         // Update the receiver chain to the next key past the one we're returning.
         self.set_receiver_chain_key(their_ephemeral, chain_key.next_chain_key());
@@ -343,21 +353,32 @@ impl RatchetState {
             .map_err(InvalidSessionError)
     }
 
-    fn store_skipped_key(&mut self, their_ephemeral: &PublicKey, key: MessageKeyGenerator) {
+    /// Cache skipped keys, given oldest first.
+    ///
+    /// The cache is stored newest first and capped at `MAX_MESSAGE_KEYS`. The result is the same,
+    /// bit for bit, as inserting each key at the front and dropping the oldest entry whenever the
+    /// cap is exceeded, but it takes linear rather than quadratic time.
+    fn store_skipped_keys(
+        &mut self,
+        their_ephemeral: &PublicKey,
+        keys_oldest_first: Vec<MessageKeyGenerator>,
+    ) {
+        if keys_oldest_first.is_empty() {
+            return;
+        }
         let chain_idx = self
             .find_receiver_chain_index(their_ephemeral)
-            .expect("store_skipped_key called for non-existent chain");
+            .expect("store_skipped_keys called for non-existent chain");
         let keys = &mut self.receiver_chains[chain_idx].message_keys;
 
-        // TODO: This insert(0) is O(n), making the skip-ahead loop O(n²).
-        // We could switch to push() (appending newest at end) with rposition()
-        // for search and remove(0) for trimming. That makes the common path
-        // O(1) per key. Deferred because it changes serialized key order,
-        // breaking bit-for-bit compatibility with the legacy implementation.
-        keys.insert(0, key.into_pb());
-        if keys.len() > consts::MAX_MESSAGE_KEYS {
-            keys.pop();
-        }
+        keys.splice(
+            0..0,
+            keys_oldest_first
+                .into_iter()
+                .rev()
+                .map(MessageKeyGenerator::into_pb),
+        );
+        keys.truncate(consts::MAX_MESSAGE_KEYS);
     }
 
     fn set_receiver_chain_key(&mut self, their_ephemeral: &PublicKey, chain_key: ChainKey) {
@@ -377,5 +398,67 @@ impl RatchetState {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The previous one-key-at-a-time storage, kept here as the reference behavior.
+    fn consume_one_by_one(state: &mut RatchetState, eph: &PublicKey, counter: u32) {
+        let mut chain_key = state
+            .find_receiver_chain_key(eph)
+            .expect("valid")
+            .expect("chain exists");
+        let idx = state.find_receiver_chain_index(eph).expect("chain exists");
+        while chain_key.index() < counter {
+            let keys = &mut state.receiver_chains[idx].message_keys;
+            keys.insert(0, chain_key.message_keys().into_pb());
+            if keys.len() > consts::MAX_MESSAGE_KEYS {
+                keys.pop();
+            }
+            chain_key = chain_key.next_chain_key();
+        }
+        state.set_receiver_chain_key(eph, chain_key.next_chain_key());
+    }
+
+    #[test]
+    fn bulk_skipped_key_storage_matches_one_by_one() {
+        let eph = KeyPair::generate(&mut rand::rng()).public_key;
+        let mut bulk = RatchetState {
+            root_key: RootKey::new([1; 32]),
+            sender_chain: None,
+            receiver_chains: vec![session_structure::Chain {
+                sender_ratchet_key: eph.serialize().to_vec(),
+                sender_ratchet_key_private: vec![],
+                chain_key: Some(ChainKey::new([42; 32], 0).to_pb()),
+                message_keys: vec![],
+            }],
+            previous_counter: 0,
+            max_forward_jumps: consts::MAX_FORWARD_JUMPS,
+        };
+        let mut reference = bulk.clone();
+
+        // Small steps, steps that partly overflow the cache, and jumps far past it.
+        for counter in [5, 6, 1500, 1600, 2500, 4200, 4201, 9000, 9001, 34_000] {
+            let chain_key = bulk
+                .find_receiver_chain_key(&eph)
+                .expect("valid")
+                .expect("chain exists");
+            bulk.consume_message_key(
+                &eph,
+                chain_key,
+                counter,
+                CiphertextMessageType::Whisper,
+                "test",
+            )
+            .expect("within the jump limit");
+            consume_one_by_one(&mut reference, &eph, counter);
+            assert!(
+                bulk.receiver_chains == reference.receiver_chains,
+                "stored chain differs after counter {counter}"
+            );
+        }
     }
 }

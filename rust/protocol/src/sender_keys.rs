@@ -212,12 +212,19 @@ impl SenderKeyState {
         self.state.clone()
     }
 
-    pub(crate) fn add_sender_message_key(&mut self, sender_message_key: &SenderMessageKey) {
-        self.state
-            .sender_message_keys
-            .push(sender_message_key.as_protobuf());
-        while self.state.sender_message_keys.len() > consts::MAX_MESSAGE_KEYS {
-            self.state.sender_message_keys.remove(0);
+    /// Add keys, oldest first, keeping only the newest `MAX_MESSAGE_KEYS`.
+    ///
+    /// Same result as appending each key in turn and dropping the oldest whenever the cap is
+    /// exceeded, in linear rather than quadratic time.
+    pub(crate) fn add_sender_message_keys(&mut self, sender_message_keys: &[SenderMessageKey]) {
+        let keys = &mut self.state.sender_message_keys;
+        keys.extend(
+            sender_message_keys
+                .iter()
+                .map(SenderMessageKey::as_protobuf),
+        );
+        if keys.len() > consts::MAX_MESSAGE_KEYS {
+            keys.drain(..keys.len() - consts::MAX_MESSAGE_KEYS);
         }
     }
 
