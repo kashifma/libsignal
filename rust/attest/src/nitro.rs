@@ -123,18 +123,24 @@ impl CoseSign1 {
     }
 
     pub fn extract_attestation_doc(&self, now: SystemTime) -> Result<AttestationDoc, NitroError> {
+        // Everything here comes from the network and is untrusted until the signature checks
+        // out, so malformed input must produce an error rather than a panic.
         let hash = Sha384::digest(self.to_canonical());
-        let r = BigNum::from_slice(&self.signature[..48]).expect("can extract r");
-        let s = BigNum::from_slice(&self.signature[48..]).expect("can extract s");
-        let sig = EcdsaSig::from_private_components(r, s).expect("can initialize signature");
+        let (r, s) = self.signature.split_at(48);
+        let sig = BigNum::from_slice(r)
+            .and_then(|r| Ok((r, BigNum::from_slice(s)?)))
+            .and_then(|(r, s)| EcdsaSig::from_private_components(r, s))
+            .map_err(|_| NitroError::InvalidSignature)?;
 
-        let doc = AttestationDoc::from_bytes(self.payload.as_slice()).expect("can parse doc");
+        let doc = AttestationDoc::from_bytes(self.payload.as_slice())?;
         let cert = doc.verified_cert(now)?;
         let key = cert
             .public_key()
             .and_then(|pub_key| pub_key.ec_key())
-            .expect("has EC key");
-        let is_valid = sig.verify(hash.as_slice(), &key).expect("can verify");
+            .map_err(|_| NitroError::InvalidCertificate("expected an EC key".to_owned()))?;
+        let is_valid = sig
+            .verify(hash.as_slice(), &key)
+            .map_err(|_| NitroError::InvalidSignature)?;
         if !is_valid {
             return Err(NitroError::InvalidSignature);
         }
@@ -166,7 +172,9 @@ impl CoseSign1 {
     fn is_valid_protected_header(bytes: &[u8]) -> bool {
         let signing_algorithm: Integer = Integer::from(1);
         let ecdsa_sha_384: Integer = Integer::from(-35);
-        let value: Value = ciborium::from_reader(bytes).expect("valid cbor");
+        let Ok(value) = ciborium::from_reader::<Value, _>(bytes) else {
+            return false;
+        };
         match value {
             Value::Map(vec) => match &vec[..] {
                 [(Value::Integer(key), Value::Integer(val))] => {
@@ -395,7 +403,10 @@ impl AttestationDoc {
     }
 
     fn validate_pcrs(&self, expected_pcrs: &PcrMap) -> Result<(), NitroError> {
-        let mut is_match = true;
+        // Every expected PCR must be present: a document that leaves one out has not proven it.
+        let mut is_match = expected_pcrs
+            .keys()
+            .all(|index| self.pcrs.iter().any(|(i, _)| i == index));
         for (index, pcr) in self.pcrs.iter() {
             is_match &= expected_pcrs
                 .get(index)
@@ -512,6 +523,37 @@ mod test {
     #[test]
     fn test_invalid_cose_sign1_payload_too_large() {
         invalid_cose_sign1_test(|subject| subject.payload = [0; 16384].to_vec());
+    }
+
+    #[test]
+    fn test_unparseable_header_is_an_error() {
+        // 0xff is not a valid start of a CBOR item.
+        invalid_cose_sign1_test(|subject| subject.protected_header = vec![0xff]);
+    }
+
+    #[test]
+    fn test_unparseable_payload_is_an_error() {
+        let timestamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1705432216);
+        let mut subject = CoseSign1::from_bytes(VALID_DOCUMENT_BYTES_2).expect("can parse");
+        subject.payload = vec![0xff];
+        assert!(matches!(
+            subject.extract_attestation_doc(timestamp),
+            Err(NitroError::InvalidCbor)
+        ));
+    }
+
+    #[test]
+    fn test_missing_expected_pcr_is_rejected() {
+        let timestamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1705432216);
+        let mut doc = CoseSign1::from_bytes(VALID_DOCUMENT_BYTES_2)
+            .expect("can parse")
+            .extract_attestation_doc(timestamp)
+            .expect("valid signature");
+        doc.pcrs.retain(|(index, _)| *index != 1);
+        assert!(matches!(
+            doc.extract_attestation_data(&get_test_pcrs()),
+            Err(NitroError::InvalidPcrs)
+        ));
     }
 
     #[test]
