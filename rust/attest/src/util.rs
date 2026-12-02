@@ -39,6 +39,11 @@ impl<K, V, const N: usize> SmallMap<K, V, N> {
         self.0.iter().find_map(|(k, v)| (key == k).then_some(v))
     }
 
+    /// Iterates over the keys, in insertion order.
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &K> {
+        self.0.iter().map(|(k, _)| k)
+    }
+
     #[allow(unused)] // Used for compile-time assertions.
     pub(super) const fn len(&self) -> usize {
         self.0.len()
