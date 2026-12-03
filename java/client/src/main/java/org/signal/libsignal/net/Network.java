@@ -23,7 +23,12 @@ import org.signal.libsignal.net.internal.ConnectChatBridge;
 public class Network {
   public enum Environment {
     STAGING(0),
-    PRODUCTION(1);
+    PRODUCTION(1),
+    /**
+     * A self-hosted server. Its hostnames are fixed when libsignal is compiled, from the
+     * LIBSIGNAL_CUSTOM_*_HOST environment variables; see libsignal_net::env::CUSTOM.
+     */
+    CUSTOM(2);
 
     // Intentionally package-private to be used in KeyTransparencyClient, without exposing it to the
     // whole world.

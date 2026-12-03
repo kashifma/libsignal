@@ -956,6 +956,93 @@ pub const PROD: Env<'static> = Env {
     reflector_providers: || &*REFLECTOR_PROVIDERS_PROD,
 };
 
+/// Builds a [`DomainConfig`] for a self-hosted server whose hostname is read at compile time
+/// from the named environment variable. Certificates are checked against the platform's trusted
+/// CAs, and there are no static fallback IPs or domain-fronting proxies.
+macro_rules! self_hosted_domain_config {
+    ($service:literal, $host_var:literal, $http_version:expr, $confirmation_header:expr) => {
+        DomainConfig {
+            connect: ConnectionConfig {
+                service: ServiceName($service),
+                hostname: match option_env!($host_var) {
+                    Some(hostname) => hostname,
+                    // `.invalid` never resolves, so an unconfigured build cannot reach any server.
+                    None => concat!($service, ".self-hosted.invalid"),
+                },
+                port: DEFAULT_HTTPS_PORT,
+                cert: RootCertificates::Native,
+                min_tls_version: Some(SslVersion::TLS1_3),
+                http_version: Some($http_version),
+                confirmation_header_name: $confirmation_header,
+                proxy: None,
+            },
+            ip_v4: &[],
+            ip_v6: &[],
+        }
+    };
+}
+
+/// An environment for a self-hosted Signal-Server deployment.
+///
+/// Hostnames are fixed when libsignal is compiled, from these environment variables:
+/// `LIBSIGNAL_CUSTOM_CHAT_HOST`, `LIBSIGNAL_CUSTOM_CDSI_HOST`, `LIBSIGNAL_CUSTOM_SVR2_HOST` and
+/// `LIBSIGNAL_CUSTOM_SVRB_HOST`. Unset hostnames resolve nowhere.
+///
+/// Enclave measurements, Raft settings and key-transparency keys are the production values: a
+/// self-hosted deployment must either run the same reproducible enclave builds or change them
+/// here.
+pub const CUSTOM: Env<'static> = Env {
+    chat_domain_config: self_hosted_domain_config!(
+        "chat",
+        "LIBSIGNAL_CUSTOM_CHAT_HOST",
+        HttpVersion::Http2,
+        Some(TIMESTAMP_HEADER_NAME)
+    ),
+    chat_ws_config: RECOMMENDED_CHAT_WS_CONFIG,
+    cdsi: EnclaveEndpoint {
+        domain_config: self_hosted_domain_config!(
+            "cdsi",
+            "LIBSIGNAL_CUSTOM_CDSI_HOST",
+            HttpVersion::Http1_1,
+            None
+        ),
+        ws_config: RECOMMENDED_WS_CONFIG,
+        params: ENDPOINT_PARAMS_CDSI_PROD,
+    },
+    svr2: Svr2Env {
+        current: EnclaveEndpoint {
+            domain_config: self_hosted_domain_config!(
+                "svr2",
+                "LIBSIGNAL_CUSTOM_SVR2_HOST",
+                HttpVersion::Http1_1,
+                None
+            ),
+            ws_config: RECOMMENDED_WS_CONFIG,
+            params: ENDPOINT_PARAMS_SVR2_2026Q3_PROD,
+        },
+        previous: None,
+    },
+    svr_b: SvrBEnv {
+        current: [
+            Some(EnvEnclaveEntry::Borrowed(&EnclaveEndpoint {
+                domain_config: self_hosted_domain_config!(
+                    "svrb",
+                    "LIBSIGNAL_CUSTOM_SVRB_HOST",
+                    HttpVersion::Http1_1,
+                    None
+                ),
+                ws_config: RECOMMENDED_WS_CONFIG,
+                params: ENDPOINT_PARAMS_SVRB_2026Q3_PROD,
+            })),
+            None,
+            None,
+        ],
+        previous: [None, None, None],
+    },
+    keytrans_config: KEYTRANS_CONFIG_PROD,
+    reflector_providers: || &*REFLECTOR_PROVIDERS_PROD,
+};
+
 pub mod constants {
     pub const CHAT_WEBSOCKET_PATH: &str = "/v1/websocket/";
     pub const CHAT_PROVISIONING_PATH: &str = "/v1/websocket/provisioning/";

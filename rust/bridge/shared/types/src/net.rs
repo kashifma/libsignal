@@ -48,6 +48,8 @@ pub use tokio::TokioAsyncContext;
 pub enum Environment {
     Staging = 0,
     Prod = 1,
+    /// A self-hosted server, configured when libsignal is built. See `libsignal_net::env::CUSTOM`.
+    Custom = 2,
 }
 
 impl Environment {
@@ -55,6 +57,7 @@ impl Environment {
         match self {
             Self::Staging => libsignal_net::env::STAGING,
             Self::Prod => libsignal_net::env::PROD,
+            Self::Custom => libsignal_net::env::CUSTOM,
         }
     }
 }
@@ -359,6 +362,7 @@ mod test {
 
     #[test_case(Environment::Staging; "staging")]
     #[test_case(Environment::Prod; "prod")]
+    #[test_case(Environment::Custom; "custom")]
     fn can_create_connection_manager(env: Environment) {
         let _ = ConnectionManager::new(
             env,
