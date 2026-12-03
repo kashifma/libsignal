@@ -205,6 +205,28 @@ impl<S: Connection> Connection for SslStream<S> {
     }
 }
 
+const DEFAULT_KEY_EXCHANGE_GROUPS: &str = "X25519:P-256:P-384";
+const SELF_HOSTED_KEY_EXCHANGE_GROUPS: &str = "X25519MLKEM768:X25519:P-256:P-384";
+
+/// Hostnames of a self-hosted Signal-Server, fixed when libsignal is compiled. They are the same
+/// variables `libsignal_net::env::CUSTOM` reads; unset ones match nothing.
+const SELF_HOSTED_HOSTS: [Option<&str>; 4] = [
+    option_env!("LIBSIGNAL_CUSTOM_CHAT_HOST"),
+    option_env!("LIBSIGNAL_CUSTOM_CDSI_HOST"),
+    option_env!("LIBSIGNAL_CUSTOM_SVR2_HOST"),
+    option_env!("LIBSIGNAL_CUSTOM_SVRB_HOST"),
+];
+
+fn is_self_hosted_host(host: Host<&str>) -> bool {
+    match host {
+        Host::Domain(name) => SELF_HOSTED_HOSTS
+            .iter()
+            .flatten()
+            .any(|configured| configured.eq_ignore_ascii_case(name)),
+        Host::Ip(_) => false,
+    }
+}
+
 fn ssl_config(
     certs: &RootCertificates,
     host: Host<&str>,
@@ -237,7 +259,15 @@ fn ssl_config(
     // This is the BoringSSL kDefaultGroups list *before* boring-rs adds support for the combined
     // X25519_MLKEM768 and P256_KYBER768_DRAFT00. chat-server doesn't support MLKEM in TLS yet.
     // We can't be any more specific because of the fallback proxies.
-    ssl.set_curves_list("X25519:P-256:P-384")?;
+    //
+    // A self-hosted server (see `libsignal_net::env::CUSTOM`) is also offered the hybrid
+    // post-quantum group first, so session keys resist "harvest now, decrypt later" attacks when
+    // that server supports it. Connections to Signal's servers are unchanged.
+    ssl.set_curves_list(if is_self_hosted_host(host) {
+        SELF_HOSTED_KEY_EXCHANGE_GROUPS
+    } else {
+        DEFAULT_KEY_EXCHANGE_GROUPS
+    })?;
 
     // Uncomment and build with the feature "dev-util" to enable NSS-standard
     //   debugging support for e.g. Wireshark.
@@ -252,6 +282,36 @@ fn ssl_config(
 
 #[cfg(test)]
 pub(crate) mod testutil {
+
+    use super::{
+        DEFAULT_KEY_EXCHANGE_GROUPS, Host, SELF_HOSTED_KEY_EXCHANGE_GROUPS, SslConnector,
+        SslMethod, is_self_hosted_host,
+    };
+
+    #[test]
+    fn key_exchange_group_lists_are_accepted() {
+        for groups in [DEFAULT_KEY_EXCHANGE_GROUPS, SELF_HOSTED_KEY_EXCHANGE_GROUPS] {
+            let mut ssl = SslConnector::builder(SslMethod::tls()).expect("valid");
+            ssl.set_curves_list(groups)
+                .unwrap_or_else(|e| panic!("{groups} rejected: {e}"));
+        }
+    }
+
+    #[test]
+    fn only_configured_self_hosted_hosts_get_post_quantum_groups() {
+        assert!(!is_self_hosted_host(Host::Domain("chat.signal.org")));
+        assert!(!is_self_hosted_host(Host::Domain("grpc.chat.signal.org")));
+        assert!(!is_self_hosted_host(Host::Ip(
+            "127.0.0.1".parse().expect("valid")
+        )));
+        if let Some(chat_host) = option_env!("LIBSIGNAL_CUSTOM_CHAT_HOST") {
+            assert!(is_self_hosted_host(Host::Domain(chat_host)));
+            assert!(is_self_hosted_host(Host::Domain(
+                &chat_host.to_ascii_uppercase()
+            )));
+        }
+    }
+
     use std::future::Future;
     use std::net::{Ipv6Addr, SocketAddr};
     use std::sync::LazyLock;
